@@ -1,0 +1,50 @@
+(*
+  =====================================================================
+  Datenbaustein: DB_Prozessdaten
+  Beschreibung : Zentrale Datenbank für Prozesswerte der CPU,
+                 die über OPC UA bzw. an eine externe Datenbank
+                 übertragen werden.
+  Ziel-CPU     : SIMATIC S7-1500 (TIA Portal V16 oder höher)
+  =====================================================================
+*)
+DATA_BLOCK "DB_Prozessdaten"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+   STRUCT
+      // --- Eingangs-/Messwerte ---
+      Temperatur_1      : Real;     // [°C]
+      Druck_1           : Real;     // [bar]
+      Durchfluss_1      : Real;     // [l/min]
+      Fuellstand_1      : Real;     // [%]
+
+      // --- Status & Zähler ---
+      Motor_Laufzeit    : DInt;     // [s]
+      Stueckzahl        : DInt;     // [-]
+      Status_Anlage     : Int;      // 0=Aus,1=Bereit,2=Lauf,3=Stör
+      Motor_Ein         : Bool;
+      Stoerung          : Bool;
+
+      // --- Zeitstempel ---
+      Zeitstempel       : DTL;
+
+      // --- Übertragungs-/Trigger-Bits ---
+      Schreibtrigger    : Bool;     // 1 = in externe DB schreiben
+      Lesetrigger       : Bool;     // 1 = per OPC UA lesen
+      Letzter_Fehler    : Word;     // Status-Code
+   END_STRUCT;
+
+BEGIN
+   Temperatur_1   := 0.0;
+   Druck_1        := 0.0;
+   Durchfluss_1   := 0.0;
+   Fuellstand_1   := 0.0;
+   Motor_Laufzeit := 0;
+   Stueckzahl     := 0;
+   Status_Anlage  := 0;
+   Motor_Ein      := FALSE;
+   Stoerung       := FALSE;
+   Schreibtrigger := FALSE;
+   Lesetrigger    := FALSE;
+   Letzter_Fehler := 16#0000;
+END_DATA_BLOCK

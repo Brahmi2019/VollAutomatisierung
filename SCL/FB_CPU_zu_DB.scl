@@ -1,0 +1,119 @@
+(*
+  =====================================================================
+  Funktionsbaustein : FB_CPU_zu_DB
+  Autor             : VollAutomatisierung
+  Zweck             : Liest ausgewählte Variablen aus der CPU (Merker,
+                      PEW, DB-Variablen) und schreibt sie in den
+                      zentralen Datenbank-DB "DB_Prozessdaten".
+                      Zusätzlich wird der Inhalt über TCP/IP (TSEND_C)
+                      an ein externes Datenbank-Gateway (z. B. SQL-
+                      Broker, Node-RED, ERP) übergeben.
+  Ziel-CPU          : SIMATIC S7-1500 (Optimized Access)
+  TIA Portal        : V16 oder höher
+  =====================================================================
+*)
+FUNCTION_BLOCK "FB_CPU_zu_DB"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Enable          : Bool;          // Aktiviert die Übertragung
+      Zyklus_ms       : Time := T#5S;  // Sendeintervall
+      ConnID          : Word := 16#01; // Verbindungs-ID für TSEND_C
+   END_VAR
+
+   VAR_IN_OUT
+      Prozessdaten    : "DB_Prozessdaten";  // Referenz auf Ziel-DB
+   END_VAR
+
+   VAR_OUTPUT
+      Done            : Bool;
+      Busy            : Bool;
+      Error           : Bool;
+      Status          : Word;
+   END_VAR
+
+   VAR
+      // Instanzen der verwendeten System-Bausteine
+      instTSEND_C     : TSEND_C;
+      instZyklusTimer : TON_TIME;
+
+      // Puffer für das Senden an die externe Datenbank
+      Sendepuffer     : Array[0..127] of Byte;
+      Sendelaenge     : UInt;
+
+      // Interne Hilfsvariablen
+      triggerSenden   : Bool;
+      erstzyklus      : Bool := TRUE;
+   END_VAR
+
+BEGIN
+   //------------------------------------------------------------------
+   // 1) Zykluszeitgeber – alle "Zyklus_ms" einen Schreibimpuls erzeugen
+   //------------------------------------------------------------------
+   instZyklusTimer(IN := Enable AND NOT instZyklusTimer.Q,
+                   PT := #Zyklus_ms);
+   #triggerSenden := instZyklusTimer.Q;
+
+   //------------------------------------------------------------------
+   // 2) Ausgewählte CPU-Variablen in den Datenbank-DB übernehmen
+   //    (Beispielhaft: Merker/Peripherie -> DB_Prozessdaten)
+   //------------------------------------------------------------------
+   IF #Enable THEN
+      // Analogwerte aus der Peripherie skalieren (Beispiel: 0..27648 => 0..100 %)
+      #Prozessdaten.Temperatur_1 := INT_TO_REAL("IW64")  * 0.003617;  // [°C]
+      #Prozessdaten.Druck_1      := INT_TO_REAL("IW66")  * 0.000361;  // [bar]
+      #Prozessdaten.Durchfluss_1 := INT_TO_REAL("IW68")  * 0.001000;  // [l/min]
+      #Prozessdaten.Fuellstand_1 := INT_TO_REAL("IW70")  * 0.003617;  // [%]
+
+      // Digitale Eingänge / Status übernehmen
+      #Prozessdaten.Motor_Ein    := "M10.0";
+      #Prozessdaten.Stoerung     := "M10.1";
+      #Prozessdaten.Status_Anlage:= "MW12";
+
+      // Zähler aktualisieren
+      IF #Prozessdaten.Motor_Ein THEN
+         #Prozessdaten.Motor_Laufzeit := #Prozessdaten.Motor_Laufzeit + 1;
+      END_IF;
+
+      // Aktuellen Zeitstempel holen
+      RD_SYS_T(OUT => #Prozessdaten.Zeitstempel);
+   END_IF;
+
+   //------------------------------------------------------------------
+   // 3) Sendepuffer für externe Datenbank (SQL-Gateway) aufbauen
+   //    Format: CSV-ähnlich  "T;D;F;L;St;Zeit\n"
+   //------------------------------------------------------------------
+   IF #triggerSenden OR #erstzyklus THEN
+      #erstzyklus := FALSE;
+
+      // Struct serialisieren (binär) – einfacher als String-Parsing
+      #Sendelaenge := Serialize(SRC_VARIABLE := #Prozessdaten,
+                                DEST_ARRAY  := #Sendepuffer,
+                                POS         := 0);
+
+      #Prozessdaten.Schreibtrigger := TRUE;
+   END_IF;
+
+   //------------------------------------------------------------------
+   // 4) TCP-Verbindung / Versand an das DB-Gateway
+   //    (die Verbindung wird projektiert in "PLC-Tags -> Verbindungen")
+   //------------------------------------------------------------------
+   #instTSEND_C(REQ     := #Prozessdaten.Schreibtrigger,
+                CONT    := TRUE,
+                LEN     := #Sendelaenge,
+                CONNECT := "HW_Connection_DB_Gateway",  // TCON_IP_v4
+                DATA    := #Sendepuffer,
+                DONE    => #Done,
+                BUSY    => #Busy,
+                ERROR   => #Error,
+                STATUS  => #Status);
+
+   // Nach erfolgreichem Senden Trigger zurücksetzen
+   IF #Done THEN
+      #Prozessdaten.Schreibtrigger := FALSE;
+      #Prozessdaten.Letzter_Fehler := 16#0000;
+   ELSIF #Error THEN
+      #Prozessdaten.Letzter_Fehler := #Status;
+   END_IF;
+
+END_FUNCTION_BLOCK
