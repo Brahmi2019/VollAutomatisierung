@@ -1,0 +1,191 @@
+(*
+  =====================================================================
+  Funktionsbaustein : FB_FileHandling
+  Autor             : VollAutomatisierung
+  Zweck             : Generisches Programmbeispiel für File Handling
+                      auf einer SIMATIC S7-1500 mit TIA Portal V20.
+                      Demonstriert das Anlegen/Überschreiben, Anhängen,
+                      Lesen und Löschen einer Textdatei auf der
+                      SIMATIC Memory Card (Ordner "UserFiles/").
+
+  Verwendete        : FileWriteC  – compact Write  (Open/Write/Close)
+  System-Bausteine    FileReadC   – compact Read   (Open/Read/Close)
+                      FileDelete  – Datei löschen
+
+  Voraussetzung     : S7-1500 CPU FW >= V3.1, TIA Portal V20,
+                      beschreibbare SIMATIC Memory Card.
+                      Der Ordner "UserFiles/" wird bei Bedarf von
+                      FileWriteC automatisch angelegt.
+  Ablaufsteuerung   : Nicht blockierende Schrittkette (CASE) analog
+                      zu FB_OPCUA_Client.
+  =====================================================================
+*)
+FUNCTION_BLOCK "FB_FileHandling"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      Enable       : Bool;
+      Write_Req    : Bool;                              // Flanke: neu anlegen / überschreiben
+      Append_Req   : Bool;                              // Flanke: Text anhängen
+      Read_Req     : Bool;                              // Flanke: Datei lesen
+      Delete_Req   : Bool;                              // Flanke: Datei löschen
+      FilePath     : String[254] := 'UserFiles/demo.txt';
+      WriteText    : String[254] := 'Hello from S7-1500;';
+   END_VAR
+
+   VAR_OUTPUT
+      Done         : Bool;
+      Busy         : Bool;
+      Error        : Bool;
+      Status       : DWord;
+      BytesWritten : UDInt;
+      BytesRead    : UDInt;
+      ReadText     : String[254];                       // zuletzt gelesener Inhalt
+   END_VAR
+
+   VAR
+      // Instanzen der System-Bausteine
+      instWriteC   : FileWriteC;
+      instReadC    : FileReadC;
+      instDel      : FileDelete;
+
+      // Puffer / Längen
+      WriteBuffer  : Array[0..253] of Byte;
+      ReadBuffer   : Array[0..253] of Byte;
+      WriteLen     : UDInt;
+      ReadLen      : UDInt;
+
+      // Schrittkette
+      Schritt      : Int := 0;
+
+      // Flankenerkennung
+      fpWrite      : Bool;
+      fpAppend     : Bool;
+      fpRead       : Bool;
+      fpDelete     : Bool;
+      edgeWrite    : Bool;
+      edgeAppend   : Bool;
+      edgeRead     : Bool;
+      edgeDelete   : Bool;
+
+      // Hilfsvariablen
+      i            : Int;
+      AppendMode   : Bool;
+   END_VAR
+
+BEGIN
+   //------------------------------------------------------------------
+   // Flankenauswertung der Anforderungen
+   //------------------------------------------------------------------
+   #edgeWrite  := #Write_Req  AND NOT #fpWrite;   #fpWrite  := #Write_Req;
+   #edgeAppend := #Append_Req AND NOT #fpAppend;  #fpAppend := #Append_Req;
+   #edgeRead   := #Read_Req   AND NOT #fpRead;    #fpRead   := #Read_Req;
+   #edgeDelete := #Delete_Req AND NOT #fpDelete;  #fpDelete := #Delete_Req;
+
+   IF NOT #Enable THEN
+      #Schritt := 0;
+      #Busy    := FALSE;
+   END_IF;
+
+   //------------------------------------------------------------------
+   // Zustandsmaschine
+   //------------------------------------------------------------------
+   CASE #Schritt OF
+
+      //---------- 0: IDLE --------------------------------------------
+      0:
+         #Busy  := FALSE;
+         #Done  := FALSE;
+         #Error := FALSE;
+         IF #Enable THEN
+            IF #edgeWrite THEN
+               #AppendMode := FALSE;
+               #Schritt    := 10;
+            ELSIF #edgeAppend THEN
+               #AppendMode := TRUE;
+               #Schritt    := 10;
+            ELSIF #edgeRead THEN
+               #Schritt := 20;
+            ELSIF #edgeDelete THEN
+               #Schritt := 30;
+            END_IF;
+         END_IF;
+
+      //---------- 10: Datei schreiben / anhängen ---------------------
+      10:
+         #Busy := TRUE;
+         // WriteText (String) in Byte-Puffer serialisieren
+         #WriteLen := Serialize(SRC_VARIABLE := #WriteText,
+                                DEST_ARRAY  := #WriteBuffer,
+                                POS         := 0);
+
+         #instWriteC(REQ       := TRUE,
+                     FileName  := #FilePath,
+                     Data      := #WriteBuffer,
+                     Len       := #WriteLen,
+                     Append    := #AppendMode,
+                     Done      => #Done,
+                     Busy      => #Busy,
+                     Error     => #Error,
+                     Status    => #Status,
+                     WrittenLen=> #BytesWritten);
+
+         IF #Done THEN
+            #Schritt := 0;
+         ELSIF #Error THEN
+            #Schritt := 98;
+         END_IF;
+
+      //---------- 20: Datei lesen ------------------------------------
+      20:
+         #Busy := TRUE;
+         #instReadC(REQ       := TRUE,
+                    FileName  := #FilePath,
+                    Data      := #ReadBuffer,
+                    MaxLen    := UDINT#254,
+                    Done      => #Done,
+                    Busy      => #Busy,
+                    Error     => #Error,
+                    Status    => #Status,
+                    ReadLen   => #ReadLen);
+
+         IF #Done THEN
+            // Byte-Puffer → ReadText zurückwandeln
+            #BytesRead := #ReadLen;
+            #ReadText  := '';
+            FOR #i := 0 TO DINT_TO_INT(UDINT_TO_DINT(#ReadLen) - 1) DO
+               IF #i < 254 THEN
+                  #ReadText := CONCAT(IN1 := #ReadText,
+                                      IN2 := BYTE_TO_CHAR(#ReadBuffer[#i]));
+               END_IF;
+            END_FOR;
+            #Schritt := 0;
+         ELSIF #Error THEN
+            #Schritt := 98;
+         END_IF;
+
+      //---------- 30: Datei löschen ----------------------------------
+      30:
+         #Busy := TRUE;
+         #instDel(REQ      := TRUE,
+                  FileName := #FilePath,
+                  Done     => #Done,
+                  Busy     => #Busy,
+                  Error    => #Error,
+                  Status   => #Status);
+
+         IF #Done THEN
+            #Schritt := 0;
+         ELSIF #Error THEN
+            #Schritt := 98;
+         END_IF;
+
+      //---------- 98: Fehler abfangen --------------------------------
+      98:
+         #Error   := TRUE;
+         #Busy    := FALSE;
+         #Schritt := 0;
+
+   END_CASE;
+
+END_FUNCTION_BLOCK
