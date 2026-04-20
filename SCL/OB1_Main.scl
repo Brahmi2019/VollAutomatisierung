@@ -1,9 +1,10 @@
 (*
   =====================================================================
   Organisationsbaustein : OB1 (Main / Program Cycle)
-  Zweck                 : Aufruf der beiden FBs
+  Zweck                 : Aufruf der FBs
                           - FB_CPU_zu_DB     (CPU -> Datenbank)
                           - FB_OPCUA_Client  (OPC-UA <-> CPU, invers)
+                          - FB_FileHandling  (Datei auf Memory Card)
   =====================================================================
 *)
 ORGANIZATION_BLOCK "Main"
@@ -34,5 +35,18 @@ BEGIN
                       Write_Req    := "HMI_OPCUA_Write",
                       ServerEndpoint := 'opc.tcp://192.168.0.50:4840',
                       Prozessdaten := "DB_Prozessdaten");
+
+   //------------------------------------------------------------------
+   // 3) Generisches File Handling auf der SIMATIC Memory Card:
+   //    Datei unter "UserFiles/demo.txt" anlegen, anhängen, lesen,
+   //    löschen (TIA V20, FileWriteC / FileReadC / FileDelete).
+   //------------------------------------------------------------------
+   "iDB_FileHandling"(Enable     := "HMI_Enable_File",
+                      Write_Req  := "HMI_File_Write",
+                      Append_Req := "HMI_File_Append",
+                      Read_Req   := "HMI_File_Read",
+                      Delete_Req := "HMI_File_Delete",
+                      FilePath   := 'UserFiles/demo.txt',
+                      WriteText  := 'Hello from S7-1500;');
 
 END_ORGANIZATION_BLOCK
