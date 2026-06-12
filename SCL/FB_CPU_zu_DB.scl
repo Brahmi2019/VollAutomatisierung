@@ -1,119 +1,245 @@
 (*
   =====================================================================
-  Funktionsbaustein : FB_CPU_zu_DB
-  Autor             : VollAutomatisierung
-  Zweck             : Liest ausgewählte Variablen aus der CPU (Merker,
-                      PEW, DB-Variablen) und schreibt sie in den
-                      zentralen Datenbank-DB "DB_Prozessdaten".
-                      Zusätzlich wird der Inhalt über TCP/IP (TSEND_C)
-                      an ein externes Datenbank-Gateway (z. B. SQL-
-                      Broker, Node-RED, ERP) übergeben.
-  Ziel-CPU          : SIMATIC S7-1500 (Optimized Access)
-  TIA Portal        : V16 oder höher
+  Funktionsbaustein : FB_CPU_zu_DB  (V2 – FAT-Review korrigiert)
+  Zweck             : Liest ausgewählte CPU-Variablen für einen
+                      parametrierbaren Ofen-Index, schreibt sie in
+                      DB_Prozessdaten und sendet per TSEND_C an ein
+                      externes Datenbank-Gateway.
+  Korrekturen V2    :
+    - Skalierbar (Ofen_Index parametrierbar)
+    - 60-s-Sendezyklus + ereignisbasiertes Sofort-Senden
+    - Änderungserkennung mit Deadband
+    - Retry-Mechanismus bei TCP-Fehler
+    - Snapshot vor Serialize (Datenkonsistenz)
+    - Diagnose-Struct
+    - Wiederanlauf-sicher via Init-Flag
+    - TIA V20 korrekte Syntax (%IW, WORD_TO_INT, POS-Variable)
+  Ziel-CPU          : SIMATIC S7-1500, TIA Portal V17+
   =====================================================================
 *)
 FUNCTION_BLOCK "FB_CPU_zu_DB"
 { S7_Optimized_Access := 'TRUE' }
-VERSION : 0.1
+VERSION : 0.2
    VAR_INPUT
-      Enable          : Bool;          // Aktiviert die Übertragung
-      Zyklus_ms       : Time := T#5S;  // Sendeintervall
-      ConnID          : Word := 16#01; // Verbindungs-ID für TSEND_C
+      Enable           : Bool;
+      Sende_Intervall  : Time := T#60S;
+      Ofen_Index       : Int  := 1;        // 1..4
+      Trigger_Sofort   : Bool;             // Sofort-Senden (Alarm)
+
+      // Peripherie-Adressen als Input, damit pro Ofen parametrierbar
+      PEW_Temperatur   : Word;
+      PEW_Druck        : Word;
+      PEW_Durchfluss   : Word;
+      PEW_Fuellstand   : Word;
+      DI_Motor_Ein     : Bool;
+      DI_Stoerung      : Bool;
+      AI_Status        : Int;
+
+      // Deadband für Änderungserkennung
+      Deadband_Temp    : Real := 0.5;      // [°C]
+      Deadband_Druck   : Real := 0.05;     // [bar]
+      Deadband_Fluss   : Real := 0.1;      // [l/min]
+      Deadband_Level   : Real := 0.5;      // [%]
    END_VAR
 
    VAR_IN_OUT
-      Prozessdaten    : "DB_Prozessdaten";  // Referenz auf Ziel-DB
+      Prozessdaten     : "DB_Prozessdaten";
    END_VAR
 
    VAR_OUTPUT
-      Done            : Bool;
-      Busy            : Bool;
-      Error           : Bool;
-      Status          : Word;
+      Done             : Bool;
+      Busy             : Bool;
+      Error            : Bool;
+      Status           : Word;
+      Aenderung_Erkannt: Bool;
    END_VAR
 
    VAR
-      // Instanzen der verwendeten System-Bausteine
-      instTSEND_C     : TSEND_C;
-      instZyklusTimer : TON_TIME;
+      instTSEND_C      : TSEND_C;
+      instZyklusTimer  : TON;
 
-      // Puffer für das Senden an die externe Datenbank
-      Sendepuffer     : Array[0..127] of Byte;
-      Sendelaenge     : UInt;
+      Sendepuffer      : Array[0..255] of Byte;
+      Sendelaenge      : UInt;
+      serPos           : DInt;
 
-      // Interne Hilfsvariablen
-      triggerSenden   : Bool;
-      erstzyklus      : Bool := TRUE;
+      // Snapshot für konsistentes Serialisieren
+      Snapshot         : "UDT_Ofendaten";
+
+      triggerSenden    : Bool;
+      triggerFlanke    : Bool;
+      fpTriggerSofort  : Bool;
+
+      // Retry
+      retryZaehler     : Int;
+      retryWarten      : TON;
+      retryAktiv       : Bool;
+      MAX_RETRIES      : Int := 3;
+
+      // Init
+      initialisiert    : Bool;
+   END_VAR
+
+   VAR CONSTANT
+      SKALA_TEMP       : Real := 0.003617;   // 27648 -> 100°C
+      SKALA_DRUCK      : Real := 0.000361;   // 27648 -> 10bar
+      SKALA_FLUSS      : Real := 0.001000;
+      SKALA_LEVEL      : Real := 0.003617;
    END_VAR
 
 BEGIN
-   //------------------------------------------------------------------
-   // 1) Zykluszeitgeber – alle "Zyklus_ms" einen Schreibimpuls erzeugen
-   //------------------------------------------------------------------
-   instZyklusTimer(IN := Enable AND NOT instZyklusTimer.Q,
-                   PT := #Zyklus_ms);
-   #triggerSenden := instZyklusTimer.Q;
-
-   //------------------------------------------------------------------
-   // 2) Ausgewählte CPU-Variablen in den Datenbank-DB übernehmen
-   //    (Beispielhaft: Merker/Peripherie -> DB_Prozessdaten)
-   //------------------------------------------------------------------
-   IF #Enable THEN
-      // Analogwerte aus der Peripherie skalieren (Beispiel: 0..27648 => 0..100 %)
-      #Prozessdaten.Temperatur_1 := INT_TO_REAL("IW64")  * 0.003617;  // [°C]
-      #Prozessdaten.Druck_1      := INT_TO_REAL("IW66")  * 0.000361;  // [bar]
-      #Prozessdaten.Durchfluss_1 := INT_TO_REAL("IW68")  * 0.001000;  // [l/min]
-      #Prozessdaten.Fuellstand_1 := INT_TO_REAL("IW70")  * 0.003617;  // [%]
-
-      // Digitale Eingänge / Status übernehmen
-      #Prozessdaten.Motor_Ein    := "M10.0";
-      #Prozessdaten.Stoerung     := "M10.1";
-      #Prozessdaten.Status_Anlage:= "MW12";
-
-      // Zähler aktualisieren
-      IF #Prozessdaten.Motor_Ein THEN
-         #Prozessdaten.Motor_Laufzeit := #Prozessdaten.Motor_Laufzeit + 1;
-      END_IF;
-
-      // Aktuellen Zeitstempel holen
-      RD_SYS_T(OUT => #Prozessdaten.Zeitstempel);
+   //==================================================================
+   // 0) Wiederanlauf / Erstinitialisierung
+   //==================================================================
+   IF NOT #initialisiert THEN
+      #retryZaehler := 0;
+      #retryAktiv   := FALSE;
+      #triggerSenden := FALSE;
+      #initialisiert := TRUE;
    END_IF;
 
-   //------------------------------------------------------------------
-   // 3) Sendepuffer für externe Datenbank (SQL-Gateway) aufbauen
-   //    Format: CSV-ähnlich  "T;D;F;L;St;Zeit\n"
-   //------------------------------------------------------------------
-   IF #triggerSenden OR #erstzyklus THEN
-      #erstzyklus := FALSE;
-
-      // Struct serialisieren (binär) – einfacher als String-Parsing
-      #Sendelaenge := Serialize(SRC_VARIABLE := #Prozessdaten,
-                                DEST_ARRAY  := #Sendepuffer,
-                                POS         := 0);
-
-      #Prozessdaten.Schreibtrigger := TRUE;
+   IF NOT #Enable THEN
+      #Done  := FALSE;
+      #Busy  := FALSE;
+      #Error := FALSE;
+      RETURN;
    END_IF;
 
-   //------------------------------------------------------------------
-   // 4) TCP-Verbindung / Versand an das DB-Gateway
-   //    (die Verbindung wird projektiert in "PLC-Tags -> Verbindungen")
-   //------------------------------------------------------------------
-   #instTSEND_C(REQ     := #Prozessdaten.Schreibtrigger,
+   //==================================================================
+   // 1) Ofen-Index prüfen
+   //==================================================================
+   IF #Ofen_Index < 1 OR #Ofen_Index > 4 THEN
+      #Error  := TRUE;
+      #Status := WORD#16#8001;
+      RETURN;
+   END_IF;
+
+   //==================================================================
+   // 2) Peripherie lesen -> UDT_Ofendaten skalieren
+   //==================================================================
+   #Prozessdaten.Oefen[#Ofen_Index].Temperatur :=
+      INT_TO_REAL(WORD_TO_INT(#PEW_Temperatur)) * #SKALA_TEMP;
+   #Prozessdaten.Oefen[#Ofen_Index].Druck :=
+      INT_TO_REAL(WORD_TO_INT(#PEW_Druck)) * #SKALA_DRUCK;
+   #Prozessdaten.Oefen[#Ofen_Index].Durchfluss :=
+      INT_TO_REAL(WORD_TO_INT(#PEW_Durchfluss)) * #SKALA_FLUSS;
+   #Prozessdaten.Oefen[#Ofen_Index].Fuellstand :=
+      INT_TO_REAL(WORD_TO_INT(#PEW_Fuellstand)) * #SKALA_LEVEL;
+
+   #Prozessdaten.Oefen[#Ofen_Index].Motor_Ein     := #DI_Motor_Ein;
+   #Prozessdaten.Oefen[#Ofen_Index].Stoerung       := #DI_Stoerung;
+   #Prozessdaten.Oefen[#Ofen_Index].Status_Anlage  := #AI_Status;
+
+   IF #Prozessdaten.Oefen[#Ofen_Index].Motor_Ein THEN
+      #Prozessdaten.Oefen[#Ofen_Index].Motor_Laufzeit :=
+         #Prozessdaten.Oefen[#Ofen_Index].Motor_Laufzeit + 1;
+   END_IF;
+
+   RD_SYS_T(OUT => #Prozessdaten.Oefen[#Ofen_Index].Zeitstempel);
+
+   //==================================================================
+   // 3) Änderungserkennung (Deadband + Störungsflanke)
+   //==================================================================
+   #Aenderung_Erkannt := FALSE;
+
+   IF ABS(#Prozessdaten.Oefen[#Ofen_Index].Temperatur -
+          #Prozessdaten.Oefen[#Ofen_Index].Prev_Temperatur) > #Deadband_Temp THEN
+      #Aenderung_Erkannt := TRUE;
+   END_IF;
+   IF ABS(#Prozessdaten.Oefen[#Ofen_Index].Druck -
+          #Prozessdaten.Oefen[#Ofen_Index].Prev_Druck) > #Deadband_Druck THEN
+      #Aenderung_Erkannt := TRUE;
+   END_IF;
+   IF ABS(#Prozessdaten.Oefen[#Ofen_Index].Durchfluss -
+          #Prozessdaten.Oefen[#Ofen_Index].Prev_Durchfluss) > #Deadband_Fluss THEN
+      #Aenderung_Erkannt := TRUE;
+   END_IF;
+   IF ABS(#Prozessdaten.Oefen[#Ofen_Index].Fuellstand -
+          #Prozessdaten.Oefen[#Ofen_Index].Prev_Fuellstand) > #Deadband_Level THEN
+      #Aenderung_Erkannt := TRUE;
+   END_IF;
+   IF #Prozessdaten.Oefen[#Ofen_Index].Stoerung AND
+      NOT #Prozessdaten.Oefen[#Ofen_Index].Prev_Stoerung THEN
+      #Aenderung_Erkannt := TRUE;
+   END_IF;
+
+   // Sofort-Trigger Flanke
+   IF #Trigger_Sofort AND NOT #fpTriggerSofort THEN
+      #Aenderung_Erkannt := TRUE;
+   END_IF;
+   #fpTriggerSofort := #Trigger_Sofort;
+
+   //==================================================================
+   // 4) Zyklus-Timer (60 s) ODER Ereignis → Senden
+   //==================================================================
+   #instZyklusTimer(IN := NOT #instZyklusTimer.Q,
+                    PT := #Sende_Intervall);
+
+   IF (#instZyklusTimer.Q OR #Aenderung_Erkannt) AND NOT #retryAktiv THEN
+      #triggerSenden := TRUE;
+
+      // Vorwerte aktualisieren (nach Trigger, nicht vorher)
+      #Prozessdaten.Oefen[#Ofen_Index].Prev_Temperatur :=
+         #Prozessdaten.Oefen[#Ofen_Index].Temperatur;
+      #Prozessdaten.Oefen[#Ofen_Index].Prev_Druck :=
+         #Prozessdaten.Oefen[#Ofen_Index].Druck;
+      #Prozessdaten.Oefen[#Ofen_Index].Prev_Durchfluss :=
+         #Prozessdaten.Oefen[#Ofen_Index].Durchfluss;
+      #Prozessdaten.Oefen[#Ofen_Index].Prev_Fuellstand :=
+         #Prozessdaten.Oefen[#Ofen_Index].Fuellstand;
+      #Prozessdaten.Oefen[#Ofen_Index].Prev_Stoerung :=
+         #Prozessdaten.Oefen[#Ofen_Index].Stoerung;
+
+      // Snapshot für konsistentes Serialize
+      #Snapshot := #Prozessdaten.Oefen[#Ofen_Index];
+      #serPos := 0;
+      #Sendelaenge := DINT_TO_UINT(
+         Serialize(SRC_VARIABLE := #Snapshot,
+                   DEST_ARRAY   := #Sendepuffer,
+                   POS          := #serPos));
+   END_IF;
+
+   //==================================================================
+   // 5) TCP senden mit Retry
+   //==================================================================
+   #retryWarten(IN := #retryAktiv,
+                PT := T#10S);
+
+   IF #retryAktiv AND #retryWarten.Q THEN
+      #retryAktiv    := FALSE;
+      #triggerSenden := TRUE;
+   END_IF;
+
+   #instTSEND_C(REQ     := #triggerSenden,
                 CONT    := TRUE,
                 LEN     := #Sendelaenge,
-                CONNECT := "HW_Connection_DB_Gateway",  // TCON_IP_v4
+                CONNECT := 16#0001,
                 DATA    := #Sendepuffer,
                 DONE    => #Done,
                 BUSY    => #Busy,
                 ERROR   => #Error,
                 STATUS  => #Status);
 
-   // Nach erfolgreichem Senden Trigger zurücksetzen
    IF #Done THEN
-      #Prozessdaten.Schreibtrigger := FALSE;
-      #Prozessdaten.Letzter_Fehler := 16#0000;
+      #triggerSenden := FALSE;
+      #retryZaehler  := 0;
+      #Prozessdaten.Diag_TCP.Sende_Zaehler_OK :=
+         #Prozessdaten.Diag_TCP.Sende_Zaehler_OK + 1;
    ELSIF #Error THEN
-      #Prozessdaten.Letzter_Fehler := #Status;
+      #triggerSenden := FALSE;
+      #Prozessdaten.Diag_TCP.Sende_Zaehler_Fehler :=
+         #Prozessdaten.Diag_TCP.Sende_Zaehler_Fehler + 1;
+      #Prozessdaten.Diag_TCP.Letzter_Fehlercode := WORD_TO_DWORD(#Status);
+      RD_SYS_T(OUT => #Prozessdaten.Diag_TCP.Fehler_Zeitstempel);
+      #Prozessdaten.Diag_TCP.Fehlerzaehler :=
+         #Prozessdaten.Diag_TCP.Fehlerzaehler + 1;
+
+      IF #retryZaehler < #MAX_RETRIES THEN
+         #retryZaehler := #retryZaehler + 1;
+         #retryAktiv   := TRUE;
+         #Prozessdaten.Diag_TCP.Retry_Zaehler := #retryZaehler;
+      END_IF;
    END_IF;
+
+   #Prozessdaten.Diag_TCP.Schritt_Aktuell := 0;
 
 END_FUNCTION_BLOCK

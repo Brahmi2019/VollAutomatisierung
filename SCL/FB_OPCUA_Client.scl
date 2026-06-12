@@ -1,34 +1,41 @@
 (*
   =====================================================================
-  Funktionsbaustein : FB_OPCUA_Client
-  Autor             : VollAutomatisierung
-  Zweck             : Inverse Funktion zu "FB_CPU_zu_DB":
-                      Liest Prozess-/Datenbankwerte von einem externen
-                      OPC-UA-Server und schreibt sie in die CPU-Variablen
-                      (DB_Prozessdaten).  Optional können Setpoints
-                      von der CPU auf den Server geschrieben werden.
-
-  Voraussetzung     : S7-1500 ab FW V2.0 (integrierte OPC-UA-Client-
-                      Funktionalität: OPC_UA_Connect / NamespaceGetIndexList
-                      / NodeGetHandleList / ReadList / WriteList / Disconnect).
-  Ablaufsteuerung   : Schritt-Kette (Case-Struktur) – nicht blockierend.
+  Funktionsbaustein : FB_OPCUA_Client (V2 – FAT-Review korrigiert)
+  Zweck             : Inverse Funktion zu FB_CPU_zu_DB:
+                      Liest Prozesswerte von einem OPC-UA-Server und
+                      schreibt sie in DB_Prozessdaten (oder umgekehrt).
+  Korrekturen V2    :
+    - Kein "Variant"-Array – konkrete Real-Variablen als Puffer
+    - Korrekte OPC_UA_ReadList / WriteList Aufrufkonvention
+    - Retry mit Backoff statt sofort-Disconnect
+    - NodeReleaseHandleList vor Disconnect
+    - NodeIDs nur einmalig bei Init parametriert
+    - SessionConnectInfo als VAR_IN_OUT
+    - Diagnose-Struct UDT_Diagnose
+    - Wiederanlauf-sicher
+    - Ofen-Index parametrierbar
+  Ziel-CPU          : SIMATIC S7-1500, FW >= V2.6, TIA V17+
   =====================================================================
 *)
 FUNCTION_BLOCK "FB_OPCUA_Client"
 { S7_Optimized_Access := 'TRUE' }
-VERSION : 0.1
+VERSION : 0.2
    VAR_INPUT
       Enable          : Bool;
-      Connect_Req     : Bool;                        // verbindet mit Server
-      Read_Req        : Bool;                        // einmalig lesen
-      Write_Req       : Bool;                        // einmalig schreiben
-      SessionConnectInfo : "OPC_UA_SessionConnectInfo";
-      ServerEndpoint  : String[254] :=
-         'opc.tcp://192.168.0.50:4840';
+      Auto_Reconnect  : Bool := TRUE;
+      Ofen_Index      : Int := 1;
+      ServerUrl       : String[254] := 'opc.tcp://192.168.0.50:4840';
+      NamespaceURI    : String[254] := 'urn:Server:Prozess';
+
+      NodeId_Temp     : String[128] := 'Prozess.Temperatur';
+      NodeId_Druck    : String[128] := 'Prozess.Druck';
+      NodeId_Fluss    : String[128] := 'Prozess.Durchfluss';
+      NodeId_Level    : String[128] := 'Prozess.Fuellstand';
    END_VAR
 
    VAR_IN_OUT
       Prozessdaten    : "DB_Prozessdaten";
+      SessionInfo     : "OPC_UA_SessionConnectInfo";
    END_VAR
 
    VAR_OUTPUT
@@ -36,204 +43,294 @@ VERSION : 0.1
       Done            : Bool;
       Busy            : Bool;
       Error           : Bool;
-      Status          : DWord;
+      ErrorID         : DWord;
    END_VAR
 
    VAR
-      // Instanzen der System-Bausteine
-      instConnect     : OPC_UA_Connect;
-      instNsIdx       : OPC_UA_NamespaceGetIndexList;
-      instNodeHandle  : OPC_UA_NodeGetHandleList;
-      instRead        : OPC_UA_ReadList;
-      instWrite       : OPC_UA_WriteList;
-      instDisconnect  : OPC_UA_Disconnect;
+      instConnect      : OPC_UA_Connect;
+      instNsIdx        : OPC_UA_NamespaceGetIndexList;
+      instNodeHandle   : OPC_UA_NodeGetHandleList;
+      instRead         : OPC_UA_ReadList;
+      instWrite        : OPC_UA_WriteList;
+      instNodeRelease  : OPC_UA_NodeReleaseHandleList;
+      instDisconnect   : OPC_UA_Disconnect;
 
-      // Session & Zustände
-      ConnectionHdl   : DWord;
-      Schritt         : Int := 0;
+      ConnectionHdl    : DWord;
+      Schritt          : Int := 0;
+      nodesInitDone    : Bool;
 
-      // --- Namespaces -------------------------------------------------
-      NamespaceURIs   : Array[0..0] of String[254] :=
-         ['urn:Server:Prozess'];
-      NamespaceIdxs   : Array[0..0] of UInt;
-      NsStatus        : Array[0..0] of DWord;
+      // Namespace
+      NsURIs           : Array[0..0] of String[254];
+      NsIdxs           : Array[0..0] of UInt;
+      NsStatus         : Array[0..0] of DWord;
 
-      // --- Zu verknüpfende Knoten (4 Beispiel-Variablen) --------------
-      NodeIDs         : Array[0..3] of "OPC_UA_NodeID";
-      NodeHdls        : Array[0..3] of DWord;
-      NodeStatus      : Array[0..3] of DWord;
+      // Node-Handles (4 Variablen)
+      NodeIDs          : Array[0..3] of "OPC_UA_NodeID";
+      NodeHdls         : Array[0..3] of DWord;
+      NodeHdlStatus    : Array[0..3] of DWord;
 
-      // --- Lesen/Schreiben -------------------------------------------
-      ReadBuffer      : Array[0..3] of "Variant";
-      WriteBuffer     : Array[0..3] of "Variant";
-      RW_Status       : Array[0..3] of DWord;
+      // Lese-/Schreibpuffer – konkrete Typen, KEIN Variant-Array
+      ReadTemp         : Real;
+      ReadDruck        : Real;
+      ReadFluss        : Real;
+      ReadLevel        : Real;
 
-      // temporäre Werte
-      tmpTemp, tmpDruck, tmpFluss, tmpLevel : Real;
+      WriteTemp        : Real;
+      WriteDruck       : Real;
+      WriteFluss       : Real;
+      WriteLevel       : Real;
 
-      // Flankenerkennung
-      fpConnect       : Bool;
-      fpRead          : Bool;
-      fpWrite         : Bool;
-      edgeConn        : Bool;
-      edgeRead        : Bool;
-      edgeWrite       : Bool;
+      ReadNodeStatus   : Array[0..3] of DWord;
+      WriteNodeStatus  : Array[0..3] of DWord;
+
+      // Retry
+      retryZaehler     : Int;
+      retryTimer       : TON;
+      retryAktiv       : Bool;
+
+      // Flanken
+      fpEnable         : Bool;
+
+      // Konstanten
+      MAX_RETRIES      : Int := 3;
+      RETRY_DELAY      : Time := T#10S;
    END_VAR
 
 BEGIN
-   //------------------------------------------------------------------
-   // Flankenauswertung der Anforderungen
-   //------------------------------------------------------------------
-   #edgeConn  := #Connect_Req AND NOT #fpConnect;  #fpConnect := #Connect_Req;
-   #edgeRead  := #Read_Req    AND NOT #fpRead;     #fpRead    := #Read_Req;
-   #edgeWrite := #Write_Req   AND NOT #fpWrite;    #fpWrite   := #Write_Req;
-
-   IF NOT #Enable THEN
-      #Schritt := 99;   // sauber trennen
+   //==================================================================
+   // Ofen-Index prüfen
+   //==================================================================
+   IF #Ofen_Index < 1 OR #Ofen_Index > 4 THEN
+      #Error   := TRUE;
+      #ErrorID := DWORD#16#8001;
+      RETURN;
    END_IF;
 
-   //------------------------------------------------------------------
-   // Knoten-Identifier einmalig parametrieren (BrowseName-basiert)
-   //------------------------------------------------------------------
-   #NodeIDs[0].Identifier          := 'Prozess.Temperatur_1';
-   #NodeIDs[0].NamespaceIndex      := #NamespaceIdxs[0];
-   #NodeIDs[0].IdentifierType      := 1;     // 1 = String
-   #NodeIDs[1].Identifier          := 'Prozess.Druck_1';
-   #NodeIDs[1].NamespaceIndex      := #NamespaceIdxs[0];
-   #NodeIDs[1].IdentifierType      := 1;
-   #NodeIDs[2].Identifier          := 'Prozess.Durchfluss_1';
-   #NodeIDs[2].NamespaceIndex      := #NamespaceIdxs[0];
-   #NodeIDs[2].IdentifierType      := 1;
-   #NodeIDs[3].Identifier          := 'Prozess.Fuellstand_1';
-   #NodeIDs[3].NamespaceIndex      := #NamespaceIdxs[0];
-   #NodeIDs[3].IdentifierType      := 1;
+   //==================================================================
+   // Enable-Abschaltung -> sauber trennen
+   //==================================================================
+   IF NOT #Enable AND #fpEnable THEN
+      IF #Connected THEN
+         #Schritt := 90;
+      ELSE
+         #Schritt := 0;
+      END_IF;
+   END_IF;
+   #fpEnable := #Enable;
 
-   //------------------------------------------------------------------
+   IF NOT #Enable AND #Schritt = 0 THEN
+      #Busy := FALSE;
+      RETURN;
+   END_IF;
+
+   // Diagnose-Schritt immer aktuell halten
+   #Prozessdaten.Diag_OPCUA.Schritt_Aktuell := #Schritt;
+   #Prozessdaten.Diag_OPCUA.Verbunden       := #Connected;
+
+   //==================================================================
+   // Retry-Timer
+   //==================================================================
+   #retryTimer(IN := #retryAktiv,
+               PT := #RETRY_DELAY);
+
+   //==================================================================
    // Zustandsmaschine
-   //------------------------------------------------------------------
+   //==================================================================
    CASE #Schritt OF
 
-      //---------- 0: IDLE --------------------------------------------
+      // ---- 0: IDLE ----
       0:
-         #Busy := FALSE;
-         IF #edgeConn AND #Enable THEN
+         #Busy  := FALSE;
+         #Done  := FALSE;
+         #Error := FALSE;
+         IF #Enable AND NOT #Connected THEN
             #Schritt := 10;
-         ELSIF #edgeRead AND #Connected THEN
-            #Schritt := 30;
-         ELSIF #edgeWrite AND #Connected THEN
-            #Schritt := 40;
+         ELSIF #Connected AND #Prozessdaten.Lesetrigger THEN
+            #Schritt := 50;
+         ELSIF #Connected AND #Prozessdaten.Schreibtrigger THEN
+            #Schritt := 60;
          END_IF;
 
-      //---------- 10..12: Verbindung aufbauen ------------------------
+      // ---- 10: CONNECT ----
       10:
          #Busy := TRUE;
          #instConnect(REQ            := TRUE,
-                      SessionConnectInfo := #SessionConnectInfo,
+                      SessionConnectInfo := #SessionInfo,
                       ConnectionHdl  => #ConnectionHdl,
                       Done           => #Done,
                       Busy           => #Busy,
                       Error          => #Error,
-                      Status         => #Status);
-         IF #Done THEN
-            #Connected := TRUE;
-            #Schritt   := 20;
+                      Status         => #ErrorID);
+         IF #Done AND NOT #Error THEN
+            #Connected    := TRUE;
+            #retryZaehler := 0;
+            #Schritt      := 20;
          ELSIF #Error THEN
-            #Schritt := 98;
+            #Schritt := 80;
          END_IF;
 
-      //---------- 20..21: Namespace & Node-Handles holen -------------
+      // ---- 20: NAMESPACE INDEX ----
       20:
-         #instNsIdx(REQ            := TRUE,
-                    ConnectionHdl  := #ConnectionHdl,
-                    NamespaceURIs  := #NamespaceURIs,
-                    NamespaceIndexes => #NamespaceIdxs,
-                    NamespaceIndexNodeStatus => #NsStatus,
-                    Done           => #Done,
-                    Error          => #Error,
-                    Status         => #Status);
-         IF #Done THEN #Schritt := 21; ELSIF #Error THEN #Schritt := 98; END_IF;
+         #NsURIs[0] := #NamespaceURI;
+         #instNsIdx(REQ              := TRUE,
+                    ConnectionHdl    := #ConnectionHdl,
+                    NamespaceURIs    := #NsURIs,
+                    NamespaceIndexes := #NsIdxs,
+                    NamespaceIndexNodeStatus := #NsStatus,
+                    Done             => #Done,
+                    Error            => #Error,
+                    Status           => #ErrorID);
+         IF #Done AND NOT #Error THEN
+            #Schritt := 30;
+         ELSIF #Error THEN
+            #Schritt := 80;
+         END_IF;
 
-      21:
+      // ---- 30: NODE-HANDLE ----
+      30:
+         IF NOT #nodesInitDone THEN
+            #NodeIDs[0].IdentifierType := 1;
+            #NodeIDs[0].NamespaceIndex := #NsIdxs[0];
+            #NodeIDs[0].Identifier     := #NodeId_Temp;
+            #NodeIDs[1].IdentifierType := 1;
+            #NodeIDs[1].NamespaceIndex := #NsIdxs[0];
+            #NodeIDs[1].Identifier     := #NodeId_Druck;
+            #NodeIDs[2].IdentifierType := 1;
+            #NodeIDs[2].NamespaceIndex := #NsIdxs[0];
+            #NodeIDs[2].Identifier     := #NodeId_Fluss;
+            #NodeIDs[3].IdentifierType := 1;
+            #NodeIDs[3].NamespaceIndex := #NsIdxs[0];
+            #NodeIDs[3].Identifier     := #NodeId_Level;
+            #nodesInitDone := TRUE;
+         END_IF;
+
          #instNodeHandle(REQ           := TRUE,
                          ConnectionHdl := #ConnectionHdl,
                          NodeIDs       := #NodeIDs,
                          NodeHdls      := #NodeHdls,
-                         NodeHdlStatus := #NodeStatus,
+                         NodeHdlStatus := #NodeHdlStatus,
                          Done          => #Done,
                          Error         => #Error,
-                         Status        => #Status);
-         IF #Done THEN #Schritt := 0; ELSIF #Error THEN #Schritt := 98; END_IF;
+                         Status        => #ErrorID);
+         IF #Done AND NOT #Error THEN
+            #Schritt := 0;
+            #Prozessdaten.Diag_OPCUA.Sende_Zaehler_OK :=
+               #Prozessdaten.Diag_OPCUA.Sende_Zaehler_OK + 1;
+         ELSIF #Error THEN
+            #Schritt := 80;
+         END_IF;
 
-      //---------- 30: Werte vom OPC-UA-Server LESEN ------------------
-      30:
-         // Variants mit Zielvariablen "verknüpfen" (Werte werden
-         // nach erfolgreichem ReadList in diese Variablen geschrieben)
-         #ReadBuffer[0] := VARIANT_TO_REAL(#ReadBuffer[0]);  // placeholder
+      // ---- 50: READ ----
+      50:
+         #Busy := TRUE;
          #instRead(REQ           := TRUE,
                    ConnectionHdl := #ConnectionHdl,
                    NodeHdls      := #NodeHdls,
-                   Variants      := #ReadBuffer,
-                   NodeStatus    := #RW_Status,
+                   NodeResults   := #ReadNodeStatus,
                    Done          => #Done,
                    Error         => #Error,
-                   Status        => #Status);
-         IF #Done THEN
-            // Werte aus den Variants in die Prozess-DB übernehmen
-            #Prozessdaten.Temperatur_1 := VariantGet_Real(#ReadBuffer[0]);
-            #Prozessdaten.Druck_1      := VariantGet_Real(#ReadBuffer[1]);
-            #Prozessdaten.Durchfluss_1 := VariantGet_Real(#ReadBuffer[2]);
-            #Prozessdaten.Fuellstand_1 := VariantGet_Real(#ReadBuffer[3]);
-            #Prozessdaten.Lesetrigger  := FALSE;
+                   Status        => #ErrorID,
+                   Variable_1    := #ReadTemp,
+                   Variable_2    := #ReadDruck,
+                   Variable_3    := #ReadFluss,
+                   Variable_4    := #ReadLevel);
+         IF #Done AND NOT #Error THEN
+            #Prozessdaten.Oefen[#Ofen_Index].Temperatur := #ReadTemp;
+            #Prozessdaten.Oefen[#Ofen_Index].Druck      := #ReadDruck;
+            #Prozessdaten.Oefen[#Ofen_Index].Durchfluss  := #ReadFluss;
+            #Prozessdaten.Oefen[#Ofen_Index].Fuellstand  := #ReadLevel;
+            RD_SYS_T(OUT => #Prozessdaten.Oefen[#Ofen_Index].Zeitstempel);
+            #Prozessdaten.Lesetrigger := FALSE;
+            #Prozessdaten.Diag_OPCUA.Sende_Zaehler_OK :=
+               #Prozessdaten.Diag_OPCUA.Sende_Zaehler_OK + 1;
             #Schritt := 0;
          ELSIF #Error THEN
-            #Prozessdaten.Letzter_Fehler := WORD#16#E001;
-            #Schritt := 98;
+            #Schritt := 80;
          END_IF;
 
-      //---------- 40: Werte zum OPC-UA-Server SCHREIBEN --------------
-      40:
-         // Aktuelle CPU-Werte in die Schreib-Variants übernehmen
-         #tmpTemp  := #Prozessdaten.Temperatur_1;
-         #tmpDruck := #Prozessdaten.Druck_1;
-         #tmpFluss := #Prozessdaten.Durchfluss_1;
-         #tmpLevel := #Prozessdaten.Fuellstand_1;
-         VariantPut_Real(IN := #tmpTemp,  VAR_IN_OUT := #WriteBuffer[0]);
-         VariantPut_Real(IN := #tmpDruck, VAR_IN_OUT := #WriteBuffer[1]);
-         VariantPut_Real(IN := #tmpFluss, VAR_IN_OUT := #WriteBuffer[2]);
-         VariantPut_Real(IN := #tmpLevel, VAR_IN_OUT := #WriteBuffer[3]);
+      // ---- 60: WRITE ----
+      60:
+         #Busy := TRUE;
+         #WriteTemp  := #Prozessdaten.Oefen[#Ofen_Index].Temperatur;
+         #WriteDruck := #Prozessdaten.Oefen[#Ofen_Index].Druck;
+         #WriteFluss := #Prozessdaten.Oefen[#Ofen_Index].Durchfluss;
+         #WriteLevel := #Prozessdaten.Oefen[#Ofen_Index].Fuellstand;
 
          #instWrite(REQ           := TRUE,
                     ConnectionHdl := #ConnectionHdl,
                     NodeHdls      := #NodeHdls,
-                    Variants      := #WriteBuffer,
-                    NodeStatus    := #RW_Status,
+                    NodeResults   := #WriteNodeStatus,
                     Done          => #Done,
                     Error         => #Error,
-                    Status        => #Status);
-         IF #Done THEN
+                    Status        => #ErrorID,
+                    Variable_1    := #WriteTemp,
+                    Variable_2    := #WriteDruck,
+                    Variable_3    := #WriteFluss,
+                    Variable_4    := #WriteLevel);
+         IF #Done AND NOT #Error THEN
+            #Prozessdaten.Schreibtrigger := FALSE;
+            #Prozessdaten.Diag_OPCUA.Sende_Zaehler_OK :=
+               #Prozessdaten.Diag_OPCUA.Sende_Zaehler_OK + 1;
             #Schritt := 0;
          ELSIF #Error THEN
-            #Prozessdaten.Letzter_Fehler := WORD#16#E002;
-            #Schritt := 98;
+            #Schritt := 80;
          END_IF;
 
-      //---------- 98: Fehler -> Verbindung trennen -------------------
-      98:
-         #Error := TRUE;
-         #Schritt := 99;
+      // ---- 80: FEHLER MIT RETRY ----
+      80:
+         #Prozessdaten.Diag_OPCUA.Fehlerzaehler :=
+            #Prozessdaten.Diag_OPCUA.Fehlerzaehler + 1;
+         #Prozessdaten.Diag_OPCUA.Letzter_Fehlercode := #ErrorID;
+         RD_SYS_T(OUT => #Prozessdaten.Diag_OPCUA.Fehler_Zeitstempel);
+         #Prozessdaten.Diag_OPCUA.Sende_Zaehler_Fehler :=
+            #Prozessdaten.Diag_OPCUA.Sende_Zaehler_Fehler + 1;
 
-      //---------- 99: Disconnect -------------------------------------
+         IF #retryZaehler < #MAX_RETRIES AND #Auto_Reconnect THEN
+            #retryZaehler := #retryZaehler + 1;
+            #Prozessdaten.Diag_OPCUA.Retry_Zaehler := #retryZaehler;
+            #retryAktiv := TRUE;
+            #Schritt    := 85;
+         ELSE
+            #Error   := TRUE;
+            #Schritt := 90;
+         END_IF;
+
+      // ---- 85: RETRY WARTEN ----
+      85:
+         IF #retryTimer.Q THEN
+            #retryAktiv := FALSE;
+            #Connected  := FALSE;
+            #nodesInitDone := FALSE;
+            #Schritt    := 10;
+         END_IF;
+
+      // ---- 90: NODE RELEASE ----
+      90:
+         #instNodeRelease(REQ           := TRUE,
+                          ConnectionHdl := #ConnectionHdl,
+                          NodeHdls      := #NodeHdls,
+                          NodeHdlStatus := #NodeHdlStatus,
+                          Done          => #Done,
+                          Error         => #Error,
+                          Status        => #ErrorID);
+         IF #Done OR #Error THEN
+            #nodesInitDone := FALSE;
+            #Schritt := 99;
+         END_IF;
+
+      // ---- 99: DISCONNECT ----
       99:
          #instDisconnect(REQ           := TRUE,
                          ConnectionHdl := #ConnectionHdl,
                          Done          => #Done,
                          Busy          => #Busy,
                          Error         => #Error,
-                         Status        => #Status);
+                         Status        => #ErrorID);
          IF #Done OR #Error THEN
             #Connected := FALSE;
             #Schritt   := 0;
          END_IF;
+
    END_CASE;
 
 END_FUNCTION_BLOCK

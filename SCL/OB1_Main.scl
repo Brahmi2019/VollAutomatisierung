@@ -1,38 +1,68 @@
 (*
   =====================================================================
-  Organisationsbaustein : OB1 (Main / Program Cycle)
-  Zweck                 : Aufruf der beiden FBs
-                          - FB_CPU_zu_DB     (CPU -> Datenbank)
-                          - FB_OPCUA_Client  (OPC-UA <-> CPU, invers)
+  OB1: Hauptprogramm (V2 – FAT-Review korrigiert)
+  Zweck : Zyklischer Aufruf der Kommunikationsbausteine.
+          Skalierbar: je Ofen eine eigene FB-Instanz mit
+          individuellen Peripherie-Adressen.
   =====================================================================
 *)
 ORGANIZATION_BLOCK "Main"
 { S7_Optimized_Access := 'TRUE' }
-VERSION : 0.1
+VERSION : 0.2
 
    VAR_TEMP
-      dummy : Bool;
+      tmpStatus : Word;
    END_VAR
 
 BEGIN
-   //------------------------------------------------------------------
-   // 1) CPU-Werte zyklisch in DB_Prozessdaten schreiben und an das
-   //    externe Datenbank-Gateway senden.
-   //------------------------------------------------------------------
-   "iDB_CPU_zu_DB"(Enable       := "HMI_Enable_Write",
-                   Zyklus_ms    := T#5S,
-                   ConnID       := 16#01,
-                   Prozessdaten := "DB_Prozessdaten");
+   //==================================================================
+   // Ofen 1: CPU-Werte -> Datenbank-Gateway
+   //==================================================================
+   "iDB_CPU_zu_DB_Ofen1"(
+      Enable          := "HMI_Enable_Write",
+      Sende_Intervall := T#60S,
+      Ofen_Index      := 1,
+      Trigger_Sofort  := "DB_Prozessdaten".Sofort_Trigger,
+      PEW_Temperatur  := %IW64,
+      PEW_Druck       := %IW66,
+      PEW_Durchfluss  := %IW68,
+      PEW_Fuellstand  := %IW70,
+      DI_Motor_Ein    := %I10.0,
+      DI_Stoerung     := %I10.1,
+      AI_Status       := WORD_TO_INT(%IW12),
+      Prozessdaten    := "DB_Prozessdaten");
 
-   //------------------------------------------------------------------
-   // 2) Inverser Pfad: Werte vom externen OPC-UA-Server lesen und in
-   //    DB_Prozessdaten übernehmen (bzw. zurückschreiben).
-   //------------------------------------------------------------------
-   "iDB_OPCUA_Client"(Enable       := "HMI_Enable_OPCUA",
-                      Connect_Req  := "HMI_OPCUA_Connect",
-                      Read_Req     := "HMI_OPCUA_Read",
-                      Write_Req    := "HMI_OPCUA_Write",
-                      ServerEndpoint := 'opc.tcp://192.168.0.50:4840',
-                      Prozessdaten := "DB_Prozessdaten");
+   //==================================================================
+   // Ofen 2: CPU-Werte -> Datenbank-Gateway (weitere Peripherie)
+   //==================================================================
+   "iDB_CPU_zu_DB_Ofen2"(
+      Enable          := "HMI_Enable_Write",
+      Sende_Intervall := T#60S,
+      Ofen_Index      := 2,
+      Trigger_Sofort  := "DB_Prozessdaten".Sofort_Trigger,
+      PEW_Temperatur  := %IW72,
+      PEW_Druck       := %IW74,
+      PEW_Durchfluss  := %IW76,
+      PEW_Fuellstand  := %IW78,
+      DI_Motor_Ein    := %I10.2,
+      DI_Stoerung     := %I10.3,
+      AI_Status       := WORD_TO_INT(%IW14),
+      Prozessdaten    := "DB_Prozessdaten");
+
+   //==================================================================
+   // OPC-UA-Client: Inverser Pfad (Server -> CPU oder CPU -> Server)
+   //==================================================================
+   "iDB_OPCUA_Client"(
+      Enable          := "HMI_Enable_OPCUA",
+      Auto_Reconnect  := TRUE,
+      Ofen_Index      := 1,
+      ServerUrl       := 'opc.tcp://192.168.0.50:4840',
+      NamespaceURI    := 'urn:Server:Prozess',
+      NodeId_Temp     := 'Prozess.Temperatur',
+      NodeId_Druck    := 'Prozess.Druck',
+      NodeId_Fluss    := 'Prozess.Durchfluss',
+      NodeId_Level    := 'Prozess.Fuellstand',
+      Prozessdaten    := "DB_Prozessdaten",
+      SessionInfo     := "DB_OPCUA_SessionInfo");
 
 END_ORGANIZATION_BLOCK

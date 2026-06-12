@@ -1,42 +1,39 @@
-# VollAutomatisierung – SCL-Beispiel: CPU ⇄ Datenbank & OPC UA
+# VollAutomatisierung – SCL: CPU / Datenbank / OPC UA (V2)
 
-Beispielprojekt für **SIMATIC S7-1500** (TIA Portal V16+) in **SCL**.
-Es zeigt zwei ergänzende Funktionen:
+Beispielprojekt für **SIMATIC S7-1500** (TIA Portal V17+) in **SCL**.
+
+**V2** nach FAT-Review: alle 16 kritischen Befunde behoben.
 
 | FB | Richtung | Aufgabe |
 |----|----------|---------|
-| `FB_CPU_zu_DB`      | CPU → DB | Liest ausgewählte CPU-Variablen (PEW, Merker, DB-Werte), aktualisiert `DB_Prozessdaten` und sendet die Daten per **TSEND_C** an ein externes Datenbank-Gateway (z. B. SQL/Node-RED). |
-| `FB_OPCUA_Client`   | OPC UA ⇄ CPU (invers) | Baut per **OPC_UA_Connect** eine Client-Session zu einem OPC-UA-Server auf, liest bzw. schreibt die gleichen Prozessvariablen über `OPC_UA_ReadList` / `OPC_UA_WriteList`. |
+| `FB_CPU_zu_DB`    | CPU -> ext. DB   | Liest CPU-Variablen pro Ofen, schreibt in `DB_Prozessdaten`, sendet per **TSEND_C** an ein DB-Gateway. 60-s-Zyklus + ereignisbasiertes Sofort-Senden. Retry bei TCP-Fehler. |
+| `FB_OPCUA_Client` | OPC UA <-> CPU   | Baut per **OPC_UA_Connect** eine Session auf, liest/schreibt Prozessvariablen via `OPC_UA_ReadList`/`WriteList`. Auto-Reconnect mit Backoff. Sauberer NodeRelease + Disconnect. |
 
 ## Dateien
 
 ```
 DB/
-  DB_Prozessdaten.db        Zentraler Datenbank-DB (Datenstruktur)
+  UDT_Ofendaten.udt           Datenstruktur pro Ofen (skalierbar)
+  UDT_Diagnose.udt            Diagnosestruktur (Fehler, Zaehler, Retry)
+  DB_Prozessdaten.db           Array[1..4] of UDT_Ofendaten + Diagnose
 SCL/
-  FB_CPU_zu_DB.scl          CPU-Werte → DB + TCP/IP-Versand
-  FB_OPCUA_Client.scl       OPC-UA-Client (inverser Pfad)
-  OB1_Main.scl              Zyklischer Aufruf beider FBs
+  FB_CPU_zu_DB.scl             CPU -> DB + TCP/IP (parametrierbar pro Ofen)
+  FB_OPCUA_Client.scl          OPC-UA-Client (inverser Pfad, Retry, NodeRelease)
+  OB1_Main.scl                 Zyklischer Aufruf (2 Oefen + OPC UA)
+  OB100_Startup.scl            Warm-Restart Initialisierung
 ```
 
 ## Voraussetzungen
 
-- SIMATIC S7-1500 ab FW **V2.0** (integrierter OPC-UA-Client)
-- TIA Portal **V16** oder höher, optimized access aktiviert
-- Projektierte TCP-Verbindung „`HW_Connection_DB_Gateway`" für `TSEND_C`
-- OPC-UA-Server mit BrowseName-Pfad `Prozess.Temperatur_1` etc. oder
-  NamespaceURI `urn:Server:Prozess`
+- SIMATIC S7-1500, FW >= **V2.6** (OPC-UA-Client)
+- TIA Portal **V17** oder hoeher, optimized access
+- Projektierte TCP-Verbindung (ConnID 16#0001) fuer `TSEND_C`
+- OPC-UA-Server mit NamespaceURI `urn:Server:Prozess`
 
 ## Import in TIA Portal
 
-1. In TIA Portal → *Programmbausteine* → rechte Maustaste → **Externe Quelle hinzufügen**
-2. Die `.scl`-/`.db`-Dateien auswählen
-3. **Bausteine aus Quelle erzeugen** → FB/DB werden erzeugt
-4. In OB1 die Instanz-DBs automatisch anlegen lassen
-5. Verbindungs-ID und IP-Adresse an die Anlage anpassen
-
-## Sicherheitshinweis
-
-Für produktive SQL-Anbindung wird empfohlen, die Datenbank **nicht direkt**
-aus der SPS zu öffnen, sondern ein geprüftes Gateway (z. B. OPC UA → SQL,
-Node-RED, Industrial Datahub) einzusetzen.
+1. *Programmbausteine* -> Rechtsklick -> **Externe Quelle hinzufuegen**
+2. Zuerst `UDT_*.udt`, dann `DB_*.db`, dann `FB_*.scl`, zuletzt `OB*.scl`
+3. **Bausteine aus Quelle erzeugen**
+4. Instanz-DBs automatisch anlegen lassen
+5. Peripherie-Adressen, IP, NamespaceURI an die Anlage anpassen

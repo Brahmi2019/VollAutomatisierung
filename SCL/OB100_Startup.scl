@@ -1,0 +1,34 @@
+(*
+  =====================================================================
+  OB100: Warm-Restart / Anlauf
+  Zweck : Initialisiert Diagnose- und Steuer-Flags nach STOP -> RUN.
+          Stellt sicher, dass Schrittketten in definiertem Zustand
+          starten und keine verwaisten Verbindungen existieren.
+  =====================================================================
+*)
+ORGANIZATION_BLOCK "Startup"
+TITLE = 'OB100 Warm Restart'
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+   VAR_TEMP
+      OB100_Info : OB_ANY_COMPATIBLE;
+   END_VAR
+
+BEGIN
+   // Trigger zurücksetzen
+   "DB_Prozessdaten".Schreibtrigger := FALSE;
+   "DB_Prozessdaten".Lesetrigger    := FALSE;
+   "DB_Prozessdaten".Sofort_Trigger := FALSE;
+
+   // TCP-Diagnose
+   "DB_Prozessdaten".Diag_TCP.Schritt_Aktuell   := 0;
+   "DB_Prozessdaten".Diag_TCP.Verbunden          := FALSE;
+   "DB_Prozessdaten".Diag_TCP.Retry_Zaehler      := 0;
+
+   // OPC-UA-Diagnose
+   "DB_Prozessdaten".Diag_OPCUA.Schritt_Aktuell  := 0;
+   "DB_Prozessdaten".Diag_OPCUA.Verbunden         := FALSE;
+   "DB_Prozessdaten".Diag_OPCUA.Retry_Zaehler     := 0;
+
+END_ORGANIZATION_BLOCK

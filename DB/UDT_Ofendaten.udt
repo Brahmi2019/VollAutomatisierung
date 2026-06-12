@@ -1,0 +1,35 @@
+(*
+  =====================================================================
+  UDT: UDT_Ofendaten
+  Beschreibung : Wiederverwendbare Datenstruktur je Ofen/Anlage.
+                 Wird als Array in DB_Prozessdaten verwendet.
+  Ziel-CPU     : SIMATIC S7-1500 (TIA Portal V17+)
+  =====================================================================
+*)
+TYPE "UDT_Ofendaten"
+VERSION : 0.1
+   STRUCT
+      // --- Messwerte ---
+      Temperatur      : Real;      // [°C]
+      Druck           : Real;      // [bar]
+      Durchfluss      : Real;      // [l/min]
+      Fuellstand      : Real;      // [%]
+
+      // --- Status & Zähler ---
+      Motor_Laufzeit  : DInt;      // [s]
+      Stueckzahl      : DInt;      // [-]
+      Status_Anlage   : Int;       // 0=Aus, 1=Bereit, 2=Lauf, 3=Stoerung
+      Motor_Ein       : Bool;
+      Stoerung        : Bool;
+
+      // --- Zeitstempel ---
+      Zeitstempel     : DTL;
+
+      // --- Vorwerte für Änderungserkennung ---
+      Prev_Temperatur : Real;
+      Prev_Druck      : Real;
+      Prev_Durchfluss : Real;
+      Prev_Fuellstand : Real;
+      Prev_Stoerung   : Bool;
+   END_STRUCT;
+END_TYPE

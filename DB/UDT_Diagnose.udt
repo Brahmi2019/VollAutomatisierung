@@ -1,0 +1,19 @@
+(*
+  =====================================================================
+  UDT: UDT_Diagnose
+  Beschreibung : Diagnosestruktur für Kommunikationsbausteine.
+  =====================================================================
+*)
+TYPE "UDT_Diagnose"
+VERSION : 0.1
+   STRUCT
+      Letzter_Fehlercode   : DWord;
+      Fehler_Zeitstempel   : DTL;
+      Fehlerzaehler        : DInt;
+      Sende_Zaehler_OK     : DInt;
+      Sende_Zaehler_Fehler : DInt;
+      Schritt_Aktuell      : Int;
+      Verbunden            : Bool;
+      Retry_Zaehler        : Int;
+   END_STRUCT;
+END_TYPE
